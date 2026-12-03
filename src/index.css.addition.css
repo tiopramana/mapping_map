@@ -1,0 +1,4 @@
+/* Crosshair cursor while picking a route point on the map */
+.picking .maplibregl-canvas {
+  cursor: crosshair !important;
+}

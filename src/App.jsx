@@ -6,7 +6,6 @@ import {
   AlertOctagon,
   CarFront,
   CheckCircle2,
-  ChevronDown,
   Construction,
   Database,
   FileWarning,
@@ -14,6 +13,7 @@ import {
   LayoutDashboard,
   Map as MapIcon,
   Menu,
+  Navigation,
   PanelLeftClose,
   PanelLeftOpen,
   Radar,
@@ -26,6 +26,8 @@ import {
 } from "lucide-react";
 import { loadMapData } from "./api";
 import { SEVERITY, TYPES, VERIFICATION, METHOD } from "./data/meta";
+import RoutePanel from "./components/RoutePanel";
+import { reverseGeocode } from "./hooks/route";
 
 const NAV = [
   { id: "overview", label: "Overview", icon: LayoutDashboard },
@@ -35,6 +37,8 @@ const NAV = [
   { id: "monitoring", label: "Monitoring", icon: Activity },
   { id: "settings", label: "Settings", icon: SlidersHorizontal },
 ];
+
+const NONE = [];
 
 const ago = (iso) => {
   const minutes = Math.max(1, Math.round((Date.now() - new Date(iso)) / 60000));
@@ -53,7 +57,7 @@ const esc = (value) =>
   );
 
 /* ------------------------------------------------------------------ */
-/* MapLibre + CARTO Positron + OpenStreetMap (sama seperti file HTML)  */
+/* MapLibre + CARTO Positron + OpenStreetMap                           */
 /* ------------------------------------------------------------------ */
 const INITIAL_VIEW = { center: [115.1889, -8.7235], zoom: 12.2 };
 
@@ -97,6 +101,8 @@ function setupLayers(map) {
     if (!map.getSource(id))
       map.addSource(id, { type: "geojson", data: EMPTY_FC, ...extra });
   };
+  addSource("route-alt-src");
+  addSource("route-main-src");
   addSource("impact-polygons-src");
   addSource("uncertainty-zones-src");
   addSource("affected-roads-src");
@@ -109,6 +115,33 @@ function setupLayers(map) {
   const add = (layer) => {
     if (!map.getLayer(layer.id)) map.addLayer(layer);
   };
+
+  /* ---- Route layers (drawn first so incidents stay on top) ---- */
+  add({
+    id: "route-alt",
+    type: "line",
+    source: "route-alt-src",
+    layout: { "line-join": "round", "line-cap": "round" },
+    paint: {
+      "line-color": "#94A3B8",
+      "line-width": 7,
+      "line-opacity": 0.85,
+    },
+  });
+  add({
+    id: "route-main-casing",
+    type: "line",
+    source: "route-main-src",
+    layout: { "line-join": "round", "line-cap": "round" },
+    paint: { "line-color": "#FFFFFF", "line-width": 11 },
+  });
+  add({
+    id: "route-main",
+    type: "line",
+    source: "route-main-src",
+    layout: { "line-join": "round", "line-cap": "round" },
+    paint: { "line-color": "#2563EB", "line-width": 6.5 },
+  });
 
   add({
     id: "impact-polygons-fill",
@@ -271,13 +304,20 @@ const LAYER_ITEMS = [
 export default function App() {
   const mapEl = useRef(null);
   const mapRef = useRef(null);
+  const pickModeRef = useRef(null);
+  const onMapPickRef = useRef(() => {});
+  const onSelectRouteRef = useRef(() => {});
+
   const [mapReady, setMapReady] = useState(false);
   const [styleVersion, setStyleVersion] = useState(0);
   const [data, setData] = useState(null);
   const [nav, setNav] = useState("live-map");
   const [mobileMenu, setMobileMenu] = useState(false);
   const [leftCollapsed, setLeftCollapsed] = useState(false);
-  const [layerOpen, setLayerOpen] = useState(true);
+  const [panel, setPanel] = useState("feed"); // "feed" | "route"
+  const [layerOpen, setLayerOpen] = useState(
+    () => typeof window === "undefined" || window.innerWidth >= 640,
+  );
   const [detailOpen, setDetailOpen] = useState(false);
   const [selectedId, setSelectedId] = useState(null);
   const [search, setSearch] = useState("");
@@ -291,6 +331,15 @@ export default function App() {
     uncertainty: true,
     markers: true,
   });
+
+  // Route search state
+  const [routeState, setRouteState] = useState({
+    from: null,
+    to: null,
+    routes: [],
+    active: 0,
+  });
+  const [pickMode, setPickMode] = useState(null); // "from" | "to" | null
 
   useEffect(() => {
     loadMapData().then(setData);
@@ -317,6 +366,49 @@ export default function App() {
   const openDetail = (id) => {
     setSelectedId(id);
     setDetailOpen(true);
+  };
+
+  /* ---- Route: pick a point on the map ---- */
+  const handleMapPick = async (which, { lng, lat }) => {
+    setPickMode(null);
+    setPanel("route");
+    setLeftCollapsed(false);
+    setRouteState((s) => ({
+      ...s,
+      [which]: { label: "Dropped pin", sub: "", lng, lat },
+    }));
+    const label = await reverseGeocode(lng, lat);
+    if (!label) return;
+    setRouteState((s) =>
+      s[which]?.lng === lng && s[which]?.lat === lat
+        ? { ...s, [which]: { ...s[which], label } }
+        : s,
+    );
+  };
+
+  pickModeRef.current = pickMode;
+  onMapPickRef.current = handleMapPick;
+  onSelectRouteRef.current = (index) =>
+    setRouteState((s) => ({ ...s, active: index }));
+
+  const fitRoute = (coords) => {
+    const map = mapRef.current;
+    if (!map || !coords?.length) return;
+    const bounds = coords.reduce(
+      (b, c) => b.extend(c),
+      new maplibregl.LngLatBounds(coords[0], coords[0]),
+    );
+    const wide = window.innerWidth >= 640;
+    map.fitBounds(bounds, {
+      padding: {
+        top: 90,
+        bottom: 90,
+        left: wide && !leftCollapsed ? 380 : 50,
+        right: wide && detailOpen ? 440 : 60,
+      },
+      maxZoom: 16,
+      duration: 800,
+    });
   };
 
   /* ---- Create the MapLibre map (re-created whenever Live Map mounts) ---- */
@@ -353,7 +445,6 @@ export default function App() {
       offset: 12,
     });
 
-    // Fallback ke raster Positron bila style vector gagal di-fetch
     map.on("error", (e) => {
       const msg = String(e?.error?.message || "").toLowerCase();
       if (!fellBack && msg.includes("fetch")) {
@@ -368,8 +459,14 @@ export default function App() {
       setStyleVersion((v) => v + 1);
     });
 
-    // Interaksi (handler berbasis layer-id tetap hidup walau style diganti)
+    // Plain map click -> set route point while in "pick" mode
+    map.on("click", (e) => {
+      if (pickModeRef.current)
+        onMapPickRef.current(pickModeRef.current, e.lngLat);
+    });
+
     map.on("click", "clusters", async (e) => {
+      if (pickModeRef.current) return;
       const f = map.queryRenderedFeatures(e.point, { layers: ["clusters"] })[0];
       if (!f) return;
       try {
@@ -391,6 +488,19 @@ export default function App() {
       map.getCanvas().style.cursor = "";
     });
 
+    // Click an alternative route to make it the active one
+    map.on("click", "route-alt", (e) => {
+      if (pickModeRef.current) return;
+      const i = e.features?.[0]?.properties?.index;
+      if (i !== undefined) onSelectRouteRef.current(Number(i));
+    });
+    map.on("mouseenter", "route-alt", () => {
+      map.getCanvas().style.cursor = "pointer";
+    });
+    map.on("mouseleave", "route-alt", () => {
+      map.getCanvas().style.cursor = "";
+    });
+
     [
       "unclustered-point",
       "affected-roads-core",
@@ -398,10 +508,12 @@ export default function App() {
       "uncertainty-zones-fill",
     ].forEach((layerId) => {
       map.on("click", layerId, (e) => {
+        if (pickModeRef.current) return;
         const id = e.features?.[0]?.properties?.id;
         if (id) openDetail(id);
       });
       map.on("mouseenter", layerId, (e) => {
+        if (pickModeRef.current) return;
         map.getCanvas().style.cursor = "pointer";
         const p = e.features?.[0]?.properties;
         if (!p) return;
@@ -481,6 +593,50 @@ export default function App() {
     map.getSource("uncertainty-zones-src").setData(impacts);
   }, [data, filtered, selectedId, mapReady, styleVersion]);
 
+  /* ---- Push route lines ---- */
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady || !map.getSource("route-main-src")) return;
+    const { routes, active } = routeState;
+    const feat = (r, index) => ({
+      type: "Feature",
+      properties: { index },
+      geometry: r.geometry,
+    });
+    map.getSource("route-main-src").setData(
+      routes[active]
+        ? {
+            type: "FeatureCollection",
+            features: [feat(routes[active], active)],
+          }
+        : EMPTY_FC,
+    );
+    map.getSource("route-alt-src").setData({
+      type: "FeatureCollection",
+      features: routes.map(feat).filter((_, i) => i !== active),
+    });
+  }, [routeState.routes, routeState.active, mapReady, styleVersion]);
+
+  /* ---- Route start / destination pins ---- */
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    const markers = [];
+    const pin = (point, text, color) => {
+      const el = document.createElement("div");
+      el.textContent = text;
+      el.style.cssText = `width:26px;height:26px;border-radius:9999px;background:${color};color:#fff;font:700 12px Inter,sans-serif;display:flex;align-items:center;justify-content:center;border:3px solid #fff;box-shadow:0 2px 8px rgba(15,23,42,.4)`;
+      markers.push(
+        new maplibregl.Marker({ element: el })
+          .setLngLat([point.lng, point.lat])
+          .addTo(map),
+      );
+    };
+    if (routeState.from) pin(routeState.from, "A", "#16a34a");
+    if (routeState.to) pin(routeState.to, "B", "#dc2626");
+    return () => markers.forEach((m) => m.remove());
+  }, [routeState.from, routeState.to, mapReady]);
+
   /* ---- Toggle visibilitas layer ---- */
   useEffect(() => {
     const map = mapRef.current;
@@ -497,6 +653,14 @@ export default function App() {
     });
   }, [layers, mapReady, styleVersion]);
 
+  // Esc cancels map-pick mode
+  useEffect(() => {
+    if (!pickMode) return;
+    const onKey = (e) => e.key === "Escape" && setPickMode(null);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [pickMode]);
+
   const selectedFeature = data?.incidents.features.find(
     (feature) => feature.properties.id === selectedId,
   );
@@ -508,40 +672,6 @@ export default function App() {
     (feature) =>
       !["resolved", "expired"].includes(feature.properties.verification_status),
   ).length;
-  const countType = (type) =>
-    filtered.filter((feature) => feature.properties.incident_type === type)
-      .length;
-  const countResolved = filtered.filter(
-    (feature) => feature.properties.verification_status === "resolved",
-  ).length;
-  const stats = [
-    { label: "Active", value: activeCount, icon: null, tone: "slate" },
-    {
-      label: "Congestion",
-      value: countType("traffic_congestion"),
-      icon: CarFront,
-      tone: "red",
-    },
-    {
-      label: "Accidents",
-      value: countType("accident"),
-      icon: AlertOctagon,
-      tone: "rose",
-    },
-    {
-      label: "Closures",
-      value: countType("road_closure"),
-      icon: Construction,
-      tone: "orange",
-    },
-    { label: "Floods", value: countType("flooding"), icon: Waves, tone: "sky" },
-    {
-      label: "Resolved",
-      value: countResolved,
-      icon: CheckCircle2,
-      tone: "emerald",
-    },
-  ];
 
   const jumpToIncident = (feature) => {
     setNav("live-map");
@@ -646,212 +776,253 @@ export default function App() {
 
       <main className="flex-1 relative overflow-hidden">
         {nav === "live-map" ? (
-          <section className="absolute inset-0 flex overflow-hidden">
+          <section
+            className={`absolute inset-0 flex overflow-hidden ${pickMode ? "picking" : ""}`}
+          >
             <div
               ref={mapEl}
               className="absolute inset-0 w-full h-full bg-slate-100"
             />
 
-            {/* Stats bar (atas, seperti di HTML) */}
-            <div className="pointer-events-none absolute top-3 left-3 right-3 z-20 justify-center hidden">
-              <div className="pointer-events-auto flex items-center gap-1.5 px-2.5 py-1.5 bg-white/95 backdrop-blur-md border border-slate-200 rounded-2xl shadow-lg overflow-x-auto max-w-full">
-                {stats.map(({ label, value, icon: Icon, tone }) => (
-                  <div
-                    key={label}
-                    className={`flex items-center gap-2 px-3 py-1 rounded-xl border shrink-0 stat-${tone}`}
-                  >
-                    {Icon ? (
-                      <Icon className="w-3.5 h-3.5" />
-                    ) : (
-                      <span className="w-2 h-2 rounded-full bg-slate-900" />
-                    )}
-                    <span className="text-[11px] font-medium text-slate-600">
-                      {label}
-                    </span>
-                    <span className="text-xs font-bold text-slate-900">
-                      {value}
-                    </span>
-                  </div>
-                ))}
+            {/* Banner while picking a point on the map */}
+            {pickMode && (
+              <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 px-4 py-2 rounded-full bg-slate-900 text-white text-xs font-semibold shadow-xl">
+                {pickMode === "from"
+                  ? "Click the map to set the starting point"
+                  : "Click the map to set the destination"}
+                <button
+                  onClick={() => setPickMode(null)}
+                  className="px-2 py-0.5 rounded-full bg-white/15 hover:bg-white/25"
+                >
+                  Cancel
+                </button>
               </div>
-            </div>
+            )}
 
-            {!leftCollapsed && (
-              <aside className="absolute top-2 bottom-3 left-3 z-20 w-[calc(100vw-24px)] sm:w-[340px] max-w-[360px] flex flex-col bg-white/95 backdrop-blur border border-slate-200 rounded-2xl shadow-xl overflow-hidden">
-                <div className="px-4 py-3 border-b border-slate-200/80 flex items-center justify-between bg-white">
-                  <div className="flex items-center gap-2">
-                    <Activity className="w-4 h-4 text-slate-700" />
-                    <h2 className="text-xs font-bold uppercase tracking-wider text-slate-800">
-                      Incident Intelligence Feed
-                    </h2>
-                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
-                      {filtered.length}
-                    </span>
-                  </div>
-                  <button
-                    onClick={() => setLeftCollapsed(true)}
-                    className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
-                    title="Collapse panel"
-                  >
-                    <PanelLeftClose className="w-4 h-4" />
-                  </button>
-                </div>
-
-                <div className="p-3 border-b border-slate-200/80 bg-slate-50/80 space-y-2.5">
-                  <div className="relative">
-                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                    <input
-                      value={search}
-                      onChange={(e) => setSearch(e.target.value)}
-                      placeholder="Search road, landmark, or incident..."
-                      className="w-full pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500/20"
-                    />
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <select
-                      value={category}
-                      onChange={(e) => setCategory(e.target.value)}
-                      className="text-[11px] font-medium bg-white border border-slate-200 rounded-xl px-2.5 py-1.5"
+            {/* Left panel: incidents feed + directions.
+                Hidden (not unmounted) when collapsed so route state survives. */}
+            <aside
+              className={`absolute top-2 bottom-3 left-3 z-20 w-[calc(100vw-24px)] sm:w-[340px] max-w-[360px] flex-col bg-white/95 backdrop-blur border border-slate-200 rounded-2xl shadow-xl overflow-hidden ${
+                leftCollapsed ? "hidden" : "flex"
+              }`}
+            >
+              <div className="px-3 py-2.5 border-b border-slate-200/80 flex items-center justify-between gap-2 bg-white">
+                <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
+                  {[
+                    ["feed", "Incidents", Activity],
+                    ["route", "Directions", Navigation],
+                  ].map(([id, label, Icon]) => (
+                    <button
+                      key={id}
+                      onClick={() => setPanel(id)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
+                        panel === id
+                          ? "bg-white text-slate-900 shadow-sm"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
                     >
-                      <option value="all">All Categories</option>
-                      {Object.entries(TYPES).map(([value, label]) => (
-                        <option key={value} value={value}>
-                          {label}
-                        </option>
-                      ))}
-                    </select>
-                    <select
-                      value={status}
-                      onChange={(e) => setStatus(e.target.value)}
-                      className="text-[11px] font-medium bg-white border border-slate-200 rounded-xl px-2.5 py-1.5"
-                    >
-                      <option value="all">All Statuses</option>
-                      {Object.entries(VERIFICATION).map(([value, label]) => (
-                        <option key={value} value={value}>
-                          {label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1 flex-wrap">
-                      {["all", "critical", "high", "medium", "low"].map(
-                        (value) => (
-                          <button
-                            key={value}
-                            onClick={() => setSeverity(value)}
-                            className={`px-2 py-1 rounded-lg text-[10px] font-semibold transition-all ${severity === value ? "bg-slate-900 text-white" : "bg-white border border-slate-200 text-slate-600"}`}
-                          >
-                            {value === "all" ? "All" : SEVERITY[value].label}
-                          </button>
-                        ),
+                      <Icon
+                        className={`w-3.5 h-3.5 ${panel === id ? "text-blue-600" : ""}`}
+                      />
+                      {label}
+                      {id === "feed" && (
+                        <span className="text-[10px] px-1.5 rounded-full bg-slate-200 text-slate-700">
+                          {filtered.length}
+                        </span>
                       )}
-                    </div>
-                    <select
-                      value={timeRange}
-                      onChange={(e) => setTimeRange(e.target.value)}
-                      className="text-[10px] font-medium bg-white border border-slate-200 rounded-lg px-2 py-1 shrink-0"
-                    >
-                      <option value="all">Any Time</option>
-                      <option value="1">Last 1h</option>
-                      <option value="6">Last 6h</option>
-                      <option value="24">Last 24h</option>
-                    </select>
-                  </div>
+                    </button>
+                  ))}
                 </div>
+                <button
+                  onClick={() => setLeftCollapsed(true)}
+                  className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+                  title="Collapse panel"
+                >
+                  <PanelLeftClose className="w-4 h-4" />
+                </button>
+              </div>
 
-                <div className="flex-1 overflow-y-auto p-2.5 space-y-2 bg-slate-50/40">
-                  {[...filtered]
-                    .sort(
-                      (a, b) =>
-                        new Date(b.properties.last_seen_at) -
-                        new Date(a.properties.last_seen_at),
-                    )
-                    .map((feature) => {
-                      const p = feature.properties;
-                      return (
-                        <button
-                          key={p.id}
-                          onClick={() => jumpToIncident(feature)}
-                          className={`w-full text-left bg-white border rounded-xl p-3 hover:shadow-sm transition-all ${
-                            p.id === selectedId
-                              ? "border-blue-500 ring-2 ring-blue-500/15"
-                              : "border-slate-200 hover:border-slate-300"
-                          }`}
-                        >
-                          <div className="flex items-start gap-2.5">
-                            <span
-                              className="mt-1 w-2.5 h-2.5 rounded-full shrink-0"
-                              style={{ background: SEVERITY[p.severity].color }}
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="flex justify-between gap-2">
-                                <h3 className="text-xs font-bold text-slate-900 truncate">
-                                  {p.title}
-                                </h3>
-                                <span className="text-[10px] text-slate-400 shrink-0">
-                                  {ago(p.last_seen_at)}
-                                </span>
-                              </div>
-                              <p className="text-[11px] text-slate-500 mt-1 truncate">
-                                {p.road_name}
-                              </p>
-                              <div className="mt-2 flex items-center justify-between">
-                                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
-                                  {TYPES[p.incident_type]}
-                                </span>
-                                <span className="text-[10px] text-slate-500">
-                                  {Math.round(p.confidence_score * 100)}%
-                                  confidence
-                                </span>
+              {/* ---- Incident feed ---- */}
+              {panel === "feed" && (
+                <>
+                  <div className="p-3 border-b border-slate-200/80 bg-slate-50/80 space-y-2.5">
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        value={search}
+                        onChange={(e) => setSearch(e.target.value)}
+                        placeholder="Search road, landmark, or incident..."
+                        className="w-full pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                      />
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <select
+                        value={category}
+                        onChange={(e) => setCategory(e.target.value)}
+                        className="text-[11px] font-medium bg-white border border-slate-200 rounded-xl px-2.5 py-1.5"
+                      >
+                        <option value="all">All Categories</option>
+                        {Object.entries(TYPES).map(([value, label]) => (
+                          <option key={value} value={value}>
+                            {label}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={status}
+                        onChange={(e) => setStatus(e.target.value)}
+                        className="text-[11px] font-medium bg-white border border-slate-200 rounded-xl px-2.5 py-1.5"
+                      >
+                        <option value="all">All Statuses</option>
+                        {Object.entries(VERIFICATION).map(([value, label]) => (
+                          <option key={value} value={value}>
+                            {label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1 flex-wrap">
+                        {["all", "critical", "high", "medium", "low"].map(
+                          (value) => (
+                            <button
+                              key={value}
+                              onClick={() => setSeverity(value)}
+                              className={`px-2 py-1 rounded-lg text-[10px] font-semibold transition-all ${severity === value ? "bg-slate-900 text-white" : "bg-white border border-slate-200 text-slate-600"}`}
+                            >
+                              {value === "all" ? "All" : SEVERITY[value].label}
+                            </button>
+                          ),
+                        )}
+                      </div>
+                      <select
+                        value={timeRange}
+                        onChange={(e) => setTimeRange(e.target.value)}
+                        className="text-[10px] font-medium bg-white border border-slate-200 rounded-lg px-2 py-1 shrink-0"
+                      >
+                        <option value="all">Any Time</option>
+                        <option value="1">Last 1h</option>
+                        <option value="6">Last 6h</option>
+                        <option value="24">Last 24h</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="flex-1 overflow-y-auto p-2.5 space-y-2 bg-slate-50/40">
+                    {[...filtered]
+                      .sort(
+                        (a, b) =>
+                          new Date(b.properties.last_seen_at) -
+                          new Date(a.properties.last_seen_at),
+                      )
+                      .map((feature) => {
+                        const p = feature.properties;
+                        return (
+                          <button
+                            key={p.id}
+                            onClick={() => jumpToIncident(feature)}
+                            className={`w-full text-left bg-white border rounded-xl p-3 hover:shadow-sm transition-all ${
+                              p.id === selectedId
+                                ? "border-blue-500 ring-2 ring-blue-500/15"
+                                : "border-slate-200 hover:border-slate-300"
+                            }`}
+                          >
+                            <div className="flex items-start gap-2.5">
+                              <span
+                                className="mt-1 w-2.5 h-2.5 rounded-full shrink-0"
+                                style={{
+                                  background: SEVERITY[p.severity].color,
+                                }}
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex justify-between gap-2">
+                                  <h3 className="text-xs font-bold text-slate-900 truncate">
+                                    {p.title}
+                                  </h3>
+                                  <span className="text-[10px] text-slate-400 shrink-0">
+                                    {ago(p.last_seen_at)}
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-slate-500 mt-1 truncate">
+                                  {p.road_name}
+                                </p>
+                                <div className="mt-2 flex items-center justify-between">
+                                  <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
+                                    {TYPES[p.incident_type]}
+                                  </span>
+                                  <span className="text-[10px] text-slate-500">
+                                    {Math.round(p.confidence_score * 100)}%
+                                    confidence
+                                  </span>
+                                </div>
                               </div>
                             </div>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  {filtered.length === 0 && (
-                    <p className="text-xs text-slate-500 p-3">
-                      No incidents match the current filters.
-                    </p>
-                  )}
-                </div>
-              </aside>
-            )}
+                          </button>
+                        );
+                      })}
+                    {filtered.length === 0 && (
+                      <p className="text-xs text-slate-500 p-3">
+                        No incidents match the current filters.
+                      </p>
+                    )}
+                  </div>
+                </>
+              )}
+
+              {/* ---- Directions (kept mounted so inputs + route survive tab switches) ---- */}
+              <div
+                className={
+                  panel === "route" ? "flex-1 min-h-0 flex flex-col" : "hidden"
+                }
+              >
+                <RoutePanel
+                  state={routeState}
+                  setState={setRouteState}
+                  incidents={data?.incidents.features ?? NONE}
+                  roads={data?.roads.features ?? NONE}
+                  pickMode={pickMode}
+                  setPickMode={setPickMode}
+                  onFit={fitRoute}
+                  onOpenIncident={jumpToIncident}
+                />
+              </div>
+            </aside>
 
             {leftCollapsed && (
               <button
                 onClick={() => setLeftCollapsed(false)}
                 className="absolute top-2 left-3 z-20 flex items-center gap-2 px-3 py-2 rounded-xl bg-white/95 border border-slate-200 shadow-lg text-xs font-semibold"
               >
-                <PanelLeftOpen className="w-4 h-4 text-blue-600" /> Incident
-                Feed
+                <PanelLeftOpen className="w-4 h-4 text-blue-600" /> Open panel
               </button>
             )}
 
-            {/* Map Layers & Legend — selalu tampil, bisa di-collapse */}
+            {/* Map Layers & Legend: full panel when open, small button when closed */}
             <div
               className={`absolute bottom-8 z-20 transition-all duration-300 ${
-                detailOpen ? "right-3 sm:right-[424px]" : "right-3"
+                detailOpen
+                  ? "right-3 sm:right-[424px] max-sm:hidden"
+                  : "right-3"
               }`}
             >
-              <div className="w-64 bg-white/95 backdrop-blur-md border border-slate-200 rounded-2xl shadow-xl p-3.5 text-xs">
-                <button
-                  type="button"
-                  onClick={() => setLayerOpen((v) => !v)}
-                  aria-expanded={layerOpen}
-                  className={`w-full flex items-center justify-between ${layerOpen ? "border-b border-slate-100 pb-2 mb-3" : ""}`}
-                >
-                  <span className="flex items-center gap-1.5 font-bold text-slate-800">
-                    <Layers className="w-3.5 h-3.5 text-blue-600" />
-                    Map Layers &amp; Legend
-                  </span>
-                  <ChevronDown
-                    className={`w-4 h-4 text-slate-400 transition-transform ${layerOpen ? "" : "-rotate-90"}`}
-                  />
-                </button>
+              {layerOpen ? (
+                <div className="w-64 bg-white/95 backdrop-blur-md border border-slate-200 rounded-2xl shadow-xl p-3.5 text-xs">
+                  <div className="flex items-center justify-between border-b border-slate-100 pb-2 mb-3">
+                    <span className="flex items-center gap-1.5 font-bold text-slate-800">
+                      <Layers className="w-3.5 h-3.5 text-blue-600" />
+                      Map Layers &amp; Legend
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setLayerOpen(false)}
+                      aria-label="Close legend"
+                      title="Close"
+                      className="p-1 rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
 
-                {layerOpen && (
                   <div className="space-y-3">
                     <div className="space-y-2">
                       {LAYER_ITEMS.map(({ key, label, swatch }) => (
@@ -913,8 +1084,17 @@ export default function App() {
                       </div>
                     </div>
                   </div>
-                )}
-              </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setLayerOpen(true)}
+                  aria-label="Open map layers and legend"
+                  className="flex items-center gap-2 px-3 py-2 rounded-xl bg-white/95 backdrop-blur border border-slate-200 shadow-lg text-xs font-semibold text-slate-800 hover:bg-white"
+                >
+                  <Layers className="w-4 h-4 text-blue-600" /> Legend
+                </button>
+              )}
             </div>
 
             {detailOpen && (
